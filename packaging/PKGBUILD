@@ -4,7 +4,7 @@ pkgver=1.0.0
 pkgrel=1
 pkgdesc="Floating horizontal accordion wallpaper carousel for KDE Plasma 6 (Wayland Layer-Shell)"
 arch=('x86_64' 'aarch64')
-url="https://github.com/BlueDragonReal/plasma-wallpicker"
+url="https://github.com/BlueCatsz/plasma-wallpicker"
 license=('MIT')
 depends=(
     'qt6-base'
