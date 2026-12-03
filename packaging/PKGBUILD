@@ -1,0 +1,42 @@
+# Maintainer: BlueDragonReal
+pkgname=plasma-wallpicker-git
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Floating horizontal accordion wallpaper carousel for KDE Plasma 6 (Wayland Layer-Shell)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/BlueDragonReal/plasma-wallpicker"
+license=('MIT')
+depends=(
+    'qt6-base'
+    'qt6-declarative'
+    'layer-shell-qt'
+    'kwindowsystem'
+    'kconfig'
+    'kirigami'
+)
+makedepends=(
+    'cmake'
+    'ninja'
+    'qt6-shadertools'
+)
+optdepends=(
+    'ffmpeg: thumbnail extraction and 1:1 animated WebP previews for video wallpapers'
+    'kdialog: native KDE folder picker dialog'
+    'libnotify: optional desktop notifications on wallpaper change'
+)
+provides=('plasma-wallpicker')
+conflicts=('plasma-wallpicker')
+source=()
+sha256sums=()
+
+build() {
+    cmake -S "${startdir}/.." -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX=/usr
+    cmake --build build
+}
+
+package() {
+    DESTDIR="${pkgdir}" cmake --install build
+    install -Dm644 "${startdir}/../LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}
