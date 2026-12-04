@@ -27,7 +27,7 @@ Window {
         var py = ky;
         rects.push({ x: px, y: py, w: topPill.width, h: topPill.height, r: topPill.radius });
         if (settingsOpen) {
-            var sx = Math.min(root.width - settingsPanel.width - 16, px + topPill.width - settingsPanel.width);
+            var sx = Math.max(16, Math.min(root.width - settingsPanel.width - 16, px + topPill.width - settingsPanel.width));
             var sy = py + topPill.height + 8;
             rects.push({ x: sx, y: sy, w: settingsPanel.width, h: settingsPanel.height, r: settingsPanel.radius });
         }
@@ -42,7 +42,12 @@ Window {
     }
     onWidthChanged: syncBlurRegions()
     onHeightChanged: syncBlurRegions()
-    onSettingsOpenChanged: Qt.callLater(syncBlurRegions)
+    onSettingsOpenChanged: {
+        if (!settingsOpen && !searchField.activeFocus) {
+            keyRoot.forceActiveFocus();
+        }
+        Qt.callLater(syncBlurRegions);
+    }
 
     onActiveChanged: {
         if (active) {
@@ -73,8 +78,11 @@ Window {
     }
 
     readonly property color activeAccent: {
-        if (controller.wallpaperCount > 0 && controller.currentIndex >= 0 && controller.currentIndex < controller.wallpaperCount) {
-            return controller.itemAt(controller.currentIndex).accent;
+        var rev = controller.modelRevision;
+        if (rev >= 0 && controller.wallpaperCount > 0 && controller.currentIndex >= 0 && controller.currentIndex < controller.wallpaperCount) {
+            var it = controller.itemAt(controller.currentIndex);
+            if (it && it.accent)
+                return it.accent;
         }
         return "#3C8CE7";
     }
@@ -101,7 +109,7 @@ Window {
 
     Item {
         id: keyRoot
-        width: Math.min(1300, root.width - 72)
+        width: Math.max(320, Math.min(1300, root.width - 72))
         height: 492
         anchors.centerIn: parent
         focus: true
@@ -193,44 +201,68 @@ Window {
                         ToolTip.text: "Select wallpaper folder"
                     }
 
-                    // Auto-scanned category chips (hidden when folder has no subfolders)
-                    Row {
+                    // Auto-scanned category chips (hidden when folder has no subfolders; scrollable if many)
+                    Flickable {
                         visible: controller.hasCategories
-                        spacing: 3
-                        Repeater {
-                            model: controller.categories
-                            delegate: Rectangle {
-                                readonly property bool active: controller.selectedCategory === modelData
-                                width: catText.implicitWidth + 16
-                                height: 28
-                                radius: 14
-                                color: active
-                                    ? Qt.rgba(activeAccent.r, activeAccent.g, activeAccent.b, 0.26)
-                                    : (catMouse.containsMouse ? "#18FFFFFF" : "transparent")
-                                border.color: active
-                                    ? Qt.rgba(activeAccent.r, activeAccent.g, activeAccent.b, 0.68)
-                                    : "transparent"
-                                border.width: 1
+                        Layout.preferredWidth: Math.min(catRow.implicitWidth, Math.max(140, keyRoot.width - 540))
+                        Layout.preferredHeight: 28
+                        contentWidth: catRow.implicitWidth
+                        contentHeight: 28
+                        clip: true
+                        interactive: contentWidth > width
+                        boundsBehavior: Flickable.StopAtBounds
 
-                                Behavior on color { ColorAnimation { duration: 140 } }
+                        WheelHandler {
+                            enabled: parent.contentWidth > parent.width
+                            acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
+                            onWheel: function(event) {
+                                var delta = Math.abs(event.angleDelta.x) > Math.abs(event.angleDelta.y)
+                                    ? event.angleDelta.x
+                                    : event.angleDelta.y;
+                                var maxX = Math.max(0, parent.contentWidth - parent.width);
+                                parent.contentX = Math.max(0, Math.min(maxX, parent.contentX - delta * 0.5));
+                                event.accepted = true;
+                            }
+                        }
 
-                                Text {
-                                    id: catText
-                                    anchors.centerIn: parent
-                                    text: modelData
-                                    color: active ? "#FFFFFF" : "#AEB7C4"
-                                    font.pixelSize: 12
-                                    font.weight: active ? Font.DemiBold : Font.Medium
-                                }
+                        Row {
+                            id: catRow
+                            spacing: 3
+                            Repeater {
+                                model: controller.categories
+                                delegate: Rectangle {
+                                    readonly property bool active: controller.selectedCategory === modelData
+                                    width: catText.implicitWidth + 16
+                                    height: 28
+                                    radius: 14
+                                    color: active
+                                        ? Qt.rgba(activeAccent.r, activeAccent.g, activeAccent.b, 0.26)
+                                        : (catMouse.containsMouse ? "#18FFFFFF" : "transparent")
+                                    border.color: active
+                                        ? Qt.rgba(activeAccent.r, activeAccent.g, activeAccent.b, 0.68)
+                                        : "transparent"
+                                    border.width: 1
 
-                                MouseArea {
-                                    id: catMouse
-                                    anchors.fill: parent
-                                    hoverEnabled: true
-                                    cursorShape: Qt.PointingHandCursor
-                                    onClicked: {
-                                        controller.selectedCategory = modelData;
-                                        keyRoot.forceActiveFocus();
+                                    Behavior on color { ColorAnimation { duration: 140 } }
+
+                                    Text {
+                                        id: catText
+                                        anchors.centerIn: parent
+                                        text: modelData
+                                        color: active ? "#FFFFFF" : "#AEB7C4"
+                                        font.pixelSize: 12
+                                        font.weight: active ? Font.DemiBold : Font.Medium
+                                    }
+
+                                    MouseArea {
+                                        id: catMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            controller.selectedCategory = modelData;
+                                            keyRoot.forceActiveFocus();
+                                        }
                                     }
                                 }
                             }
@@ -363,6 +395,11 @@ Window {
                                     keyRoot.forceActiveFocus();
                                     controller.applyByIndex(controller.currentIndex);
                                 }
+                                Keys.onEnterPressed: {
+                                    keyRoot.forceActiveFocus();
+                                    controller.applyByIndex(controller.currentIndex);
+                                }
+                                Keys.onDownPressed: keyRoot.forceActiveFocus()
                             }
                         }
                     }
@@ -476,6 +513,7 @@ Window {
                 clip: false
 
                 readonly property int totalCount: controller.wallpaperCount
+                readonly property int modelRev: controller.modelRevision
                 readonly property bool infiniteLoop: totalCount >= 9
                 readonly property int slotCount: infiniteLoop ? 15 : totalCount
 
@@ -503,6 +541,7 @@ Window {
                 }
 
                 function resetToCurrent() {
+                    previewOverrides = ({});
                     snapVisual = true;
                     virtualIndex = controller.currentIndex;
                     snapVisual = false;
@@ -529,11 +568,18 @@ Window {
                             : event.angleDelta.x;
                         if (delta === 0) return;
                         carouselBox.wheelAccum += delta;
-                        if (carouselBox.wheelAccum >= 120) {
+                        var steps = 0;
+                        while (carouselBox.wheelAccum >= 120 && steps < 3) {
                             carouselBox.stepBy(-1);
-                            carouselBox.wheelAccum = 0;
-                        } else if (carouselBox.wheelAccum <= -120) {
+                            carouselBox.wheelAccum -= 120;
+                            steps++;
+                        }
+                        while (carouselBox.wheelAccum <= -120 && steps < 3) {
                             carouselBox.stepBy(1);
+                            carouselBox.wheelAccum += 120;
+                            steps++;
+                        }
+                        if (steps >= 3) {
                             carouselBox.wheelAccum = 0;
                         }
                         event.accepted = true;
@@ -551,9 +597,12 @@ Window {
                         readonly property int itemIndex: carouselBox.totalCount > 0
                             ? ((k % carouselBox.totalCount) + carouselBox.totalCount) % carouselBox.totalCount
                             : 0
-                        readonly property var itemData: carouselBox.totalCount > 0
+                        readonly property var itemData: (carouselBox.modelRev >= 0 && carouselBox.totalCount > 0)
                             ? controller.itemAt(itemIndex)
                             : null
+                        readonly property color cardAccent: (itemData && itemData.accent)
+                            ? Qt.color(itemData.accent)
+                            : "#3C8CE7"
 
                         readonly property real d: k - carouselBox.visualPos
                         readonly property real absD: Math.abs(d)
@@ -568,11 +617,11 @@ Window {
                             : (d > 0 ? 1.0 : -1.0) * (222.0 + (absD - 1.0) * 75.0)
 
                         readonly property string livePreviewUri: {
-                            if (!itemData) return "";
+                            if (!itemData || !itemData.path) return "";
                             return carouselBox.previewOverrides[itemData.path] || itemData.previewUri || "";
                         }
 
-                        visible: itemData !== null && opacity > 0.01
+                        visible: itemData !== null && Boolean(itemData.path) && opacity > 0.01
                         opacity: carouselBox.infiniteLoop ? Math.max(0.0, Math.min(1.0, 7.2 - absD)) : 1.0
                         x: carouselBox.width / 2 + xOffset - cardW / 2
                         y: (carouselBox.height - cardH) / 2
@@ -591,7 +640,7 @@ Window {
                             width: parent.width + 16
                             height: parent.height + 16
                             radius: 21
-                            color: itemData ? Qt.rgba(Qt.color(itemData.accent).r, Qt.color(itemData.accent).g, Qt.color(itemData.accent).b, 0.14) : "transparent"
+                            color: Qt.rgba(cardRoot.cardAccent.r, cardRoot.cardAccent.g, cardRoot.cardAccent.b, 0.14)
                             opacity: cardRoot.focusFactor
                         }
 
@@ -600,7 +649,7 @@ Window {
                             width: parent.width + 7
                             height: parent.height + 7
                             radius: 17
-                            color: itemData ? Qt.rgba(Qt.color(itemData.accent).r, Qt.color(itemData.accent).g, Qt.color(itemData.accent).b, 0.22) : "transparent"
+                            color: Qt.rgba(cardRoot.cardAccent.r, cardRoot.cardAccent.g, cardRoot.cardAccent.b, 0.22)
                             opacity: cardRoot.focusFactor
                         }
 
@@ -619,7 +668,7 @@ Window {
 
                             Image {
                                 anchors.fill: parent
-                                source: itemData ? itemData.thumbUri : ""
+                                source: (itemData && itemData.thumbUri) ? itemData.thumbUri : ""
                                 sourceSize.width: 480
                                 sourceSize.height: 480
                                 fillMode: Image.PreserveAspectCrop
@@ -631,7 +680,7 @@ Window {
                             // 1:1 native card-cropped WebP AnimatedImage preview
                             AnimatedImage {
                                 anchors.fill: parent
-                                visible: cardRoot.isCurrent && itemData !== null && itemData.isVideo && controller.animatedPreviewEnabled && cardRoot.livePreviewUri !== ""
+                                visible: cardRoot.isCurrent && Boolean(itemData && itemData.isVideo) && controller.animatedPreviewEnabled && cardRoot.livePreviewUri !== ""
                                 source: visible ? cardRoot.livePreviewUri : ""
                                 playing: visible
                                 fillMode: Image.PreserveAspectCrop
@@ -676,7 +725,7 @@ Window {
                                 anchors.bottomMargin: 12
                                 horizontalAlignment: Text.AlignHCenter
                                 elide: Text.ElideRight
-                                text: itemData ? itemData.title : ""
+                                text: (itemData && itemData.title) ? itemData.title : ""
                                 color: "#E8EDF5"
                                 font.pixelSize: 12
                                 font.weight: Font.Medium
@@ -690,8 +739,8 @@ Window {
                             radius: 16
                             color: "transparent"
                             border.width: cardRoot.isCurrent ? 1.5 : 1
-                            border.color: (cardRoot.isCurrent && itemData)
-                                ? Qt.rgba(Qt.color(itemData.accent).r, Qt.color(itemData.accent).g, Qt.color(itemData.accent).b, 0.88)
+                            border.color: cardRoot.isCurrent
+                                ? Qt.rgba(cardRoot.cardAccent.r, cardRoot.cardAccent.g, cardRoot.cardAccent.b, 0.88)
                                 : (cardMouse.containsMouse ? "#55FFFFFF" : "#20FFFFFF")
                         }
 
@@ -745,9 +794,18 @@ Window {
         x: {
             var kx = (root.width - keyRoot.width) / 2;
             var px = kx + (keyRoot.width - topPill.width) / 2;
-            return Math.min(root.width - width - 16, px + topPill.width - width);
+            return Math.max(16, Math.min(root.width - width - 16, px + topPill.width - width));
         }
         y: (root.height - keyRoot.height) / 2 + topPill.height + 8
+
+        onXChanged: if (root.settingsOpen) root.syncBlurRegions()
+        onYChanged: if (root.settingsOpen) root.syncBlurRegions()
+        onHeightChanged: if (root.settingsOpen) root.syncBlurRegions()
+
+        Keys.onEscapePressed: {
+            root.settingsOpen = false;
+            keyRoot.forceActiveFocus();
+        }
 
         Behavior on opacity { NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
         Behavior on scale { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
@@ -894,6 +952,7 @@ Window {
                     id: blurSlider
                     Layout.fillWidth: true
                     implicitHeight: 22
+                    focusPolicy: Qt.NoFocus
                     from: 0
                     to: 64
                     stepSize: 2

@@ -9,6 +9,7 @@ license=('MIT')
 depends=(
     'qt6-base'
     'qt6-declarative'
+    'qt6-imageformats'
     'layer-shell-qt'
     'kwindowsystem'
     'kconfig'
@@ -22,6 +23,7 @@ makedepends=(
 optdepends=(
     'ffmpeg: thumbnail extraction and 1:1 animated WebP previews for video wallpapers'
     'kdialog: native KDE folder picker dialog'
+    'zenity: fallback folder picker dialog when kdialog is unavailable'
     'libnotify: optional desktop notifications on wallpaper change'
 )
 provides=('plasma-wallpicker')

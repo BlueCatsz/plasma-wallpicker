@@ -8,12 +8,15 @@
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
 #include <QDBusMessage>
+#include <QDBusReply>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QImage>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QTextStream>
+#include <QXmlStreamReader>
 
 #include <algorithm>
 #include <array>
@@ -108,7 +111,10 @@ std::vector<Cluster> extractColorway(const QString &imagePath, QColor &outDarkVi
     constexpr int K = 6;
     std::array<RgbF, K> centers{};
     // Deterministic farthest-point seeding (K-Means++ deterministic variant)
-    centers[0] = pixels[pixels.size() / 2];
+    // Seed from the true center pixel (w/2, h/2) rather than the left-edge midpoint.
+    const size_t centerIdx = static_cast<size_t>(img.height() / 2) * static_cast<size_t>(img.width())
+        + static_cast<size_t>(img.width() / 2);
+    centers[0] = pixels[std::min(centerIdx, pixels.size() - 1)];
     std::vector<double> minDist(pixels.size(), 1e18);
 
     for (int c = 1; c < K; ++c) {
@@ -191,11 +197,39 @@ std::vector<Cluster> extractColorway(const QString &imagePath, QColor &outDarkVi
     return clusters;
 }
 
-void writeColorGroup(KConfig &cfg, const QString &group, const QMap<QString, QColor> &entries) {
-    KConfigGroup grp(&cfg, group);
+void writeColorGroup(KConfigGroup &grp, const QMap<QString, QColor> &entries) {
     for (auto it = entries.cbegin(); it != entries.cend(); ++it) {
         grp.writeEntry(it.key(), rgbStr(it.value()));
     }
+}
+
+void writeColorGroup(KConfig &cfg, const QString &group, const QMap<QString, QColor> &entries) {
+    KConfigGroup grp(&cfg, group);
+    writeColorGroup(grp, entries);
+}
+
+QStringList queryKonsoleSessionPaths(const QDBusConnection &bus, const QString &service) {
+    QDBusMessage introMsg = QDBusMessage::createMethodCall(
+        service,
+        QStringLiteral("/Sessions"),
+        QStringLiteral("org.freedesktop.DBus.Introspectable"),
+        QStringLiteral("Introspect"));
+    const QDBusReply<QString> reply = bus.call(introMsg, QDBus::Block, 200);
+    QStringList paths;
+    if (reply.isValid()) {
+        QXmlStreamReader xml(reply.value());
+        while (!xml.atEnd()) {
+            if (xml.readNext() == QXmlStreamReader::StartElement && xml.name() == QStringLiteral("node")) {
+                const QString name = xml.attributes().value(QStringLiteral("name")).toString();
+                bool ok = false;
+                const int id = name.toInt(&ok);
+                if (ok && id > 0) {
+                    paths.append(QStringLiteral("/Sessions/%1").arg(id));
+                }
+            }
+        }
+    }
+    return paths;
 }
 
 void syncKonsolePalette(const QColor &bgBase, const QColor &fgBase, const std::array<QColor, 6> &palette6) {
@@ -207,8 +241,8 @@ void syncKonsolePalette(const QColor &bgBase, const QColor &fgBase, const std::a
     const QColor c7 = blendRgb(fgBase, palette6[0], 0.12);
 
     auto writeSchemeFile = [&](const QString &name) {
-        QFile f(konsoleDir + QLatin1Char('/') + name + QStringLiteral(".colorscheme"));
-        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text))
+        QSaveFile f(konsoleDir + QLatin1Char('/') + name + QStringLiteral(".colorscheme"));
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Text))
             return;
         QTextStream out(&f);
         auto writeEntry = [&](const QString &sec, const QColor &c) {
@@ -236,6 +270,8 @@ void syncKonsolePalette(const QColor &bgBase, const QColor &fgBase, const std::a
             << "Description=" << name << "\n"
             << "Opacity=0.85\n"
             << "Wallpaper=\n";
+        out.flush();
+        f.commit();
     };
 
     KConfig konsoleRc(QStringLiteral("konsolerc"));
@@ -257,14 +293,23 @@ void syncKonsolePalette(const QColor &bgBase, const QColor &fgBase, const std::a
 
     const QString profileName = profileCfg.group(QStringLiteral("General")).readEntry(QStringLiteral("Name"), QFileInfo(defaultProfile).completeBaseName());
     auto bus = QDBusConnection::sessionBus();
-    const auto services = bus.interface()->registeredServiceNames().value();
+    auto *iface = bus.interface();
+    if (!bus.isConnected() || !iface)
+        return;
+    const auto services = iface->registeredServiceNames().value();
     for (const QString &svc : services) {
         if (!svc.startsWith(QStringLiteral("org.kde.konsole")))
             continue;
-        for (int s = 1; s <= 8; ++s) {
+        QStringList sessionPaths = queryKonsoleSessionPaths(bus, svc);
+        if (sessionPaths.isEmpty()) {
+            for (int s = 1; s <= 8; ++s) {
+                sessionPaths.append(QStringLiteral("/Sessions/%1").arg(s));
+            }
+        }
+        for (const QString &path : sessionPaths) {
             QDBusMessage call = QDBusMessage::createMethodCall(
                 svc,
-                QStringLiteral("/Sessions/%1").arg(s),
+                path,
                 QStringLiteral("org.kde.konsole.Session"),
                 QStringLiteral("setProfile"));
             call << profileName;
@@ -277,9 +322,11 @@ void syncKonsolePalette(const QColor &bgBase, const QColor &fgBase, const std::a
 
 namespace ThemeSync {
 
-void applyFromImage(const QString &imagePath, bool syncKonsole) {
+bool applyFromImage(const QString &imagePath, bool syncKonsole) {
     QColor avgVibe;
     auto clusters = extractColorway(imagePath, avgVibe);
+    if (clusters.empty())
+        return false;
 
     // Pick a dark background anchored to the wallpaper's actual color atmosphere (deep & readable!)
     QColor darkAnchor = avgVibe;
@@ -304,15 +351,19 @@ void applyFromImage(const QString &imagePath, bool syncKonsole) {
 
     // Build 6 distinct, faithful colorway tones from the wallpaper's K-Means clusters
     std::vector<QColor> rawPalette;
+    rawPalette.reserve(6);
     for (const auto &cl : clusters) {
         rawPalette.push_back(makeReadableTone(cl.color, 0.56, 0.78, 0.84));
     }
+    const size_t origCount = rawPalette.size();
     while (rawPalette.size() < 6) {
-        const QColor seed = rawPalette.empty() ? QColor(186, 196, 210) : rawPalette[rawPalette.size() % rawPalette.size()];
-        rawPalette.push_back(blendRgb(seed, QColor(210, 216, 226), 0.35));
+        const size_t padIdx = rawPalette.size() - origCount;
+        const QColor seed = rawPalette[rawPalette.size() % origCount];
+        const double t = std::clamp(0.22 + 0.14 * static_cast<double>(padIdx), 0.22, 0.68);
+        rawPalette.push_back(blendRgb(seed, QColor(210, 216, 226), t));
     }
 
-    // Sort a view of the 6 tones by hue/luminance so Color1..Color6 present a cohesive natural gradient colorway
+    // Score-ranked 6-tone wallpaper colorway for Konsole Color1..Color6
     std::array<QColor, 6> palette6 = {
         rawPalette[0], rawPalette[1], rawPalette[2], rawPalette[3], rawPalette[4], rawPalette[5]
     };
@@ -366,7 +417,13 @@ void applyFromImage(const QString &imagePath, bool syncKonsole) {
         writeColorGroup(target, QStringLiteral("Colors:Tooltip"), makeGroup(bgHeader, bgAlt, fgNormal));
         writeColorGroup(target, QStringLiteral("Colors:Complementary"), makeGroup(bgWindow, bgAlt, fgNormal));
         writeColorGroup(target, QStringLiteral("Colors:Header"), makeGroup(bgHeader, bgAlt, fgNormal));
-        writeColorGroup(target, QStringLiteral("Colors:Header][Inactive"), makeGroup(bgWindow, bgAlt, fgInactive));
+        {
+            KConfigGroup headerGrp(&target, QStringLiteral("Colors:Header"));
+            KConfigGroup inactiveHeaderGrp(&headerGrp, QStringLiteral("Inactive"));
+            writeColorGroup(inactiveHeaderGrp, makeGroup(bgWindow, bgAlt, fgInactive));
+        }
+        // Clean up any legacy flat group written with escaped brackets
+        target.deleteGroup(QStringLiteral("Colors:Header][Inactive"));
 
         KConfigGroup wm(&target, QStringLiteral("WM"));
         wm.writeEntry(QStringLiteral("activeBackground"), rgbStr(bgHeader));
@@ -398,16 +455,20 @@ void applyFromImage(const QString &imagePath, bool syncKonsole) {
     }
     kdeglobals.sync();
 
-    QDBusMessage msg = QDBusMessage::createSignal(
-        QStringLiteral("/KGlobalSettings"),
-        QStringLiteral("org.kde.KGlobalSettings"),
-        QStringLiteral("notifyChange"));
-    msg << 0 << 0;
-    QDBusConnection::sessionBus().send(msg);
+    auto bus = QDBusConnection::sessionBus();
+    if (bus.isConnected()) {
+        QDBusMessage msg = QDBusMessage::createSignal(
+            QStringLiteral("/KGlobalSettings"),
+            QStringLiteral("org.kde.KGlobalSettings"),
+            QStringLiteral("notifyChange"));
+        msg << 0 << 0;
+        bus.send(msg);
+    }
 
     if (syncKonsole) {
         syncKonsolePalette(bgKonsole, fgNormal, palette6);
     }
+    return true;
 }
 
 } // namespace ThemeSync

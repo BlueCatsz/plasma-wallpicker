@@ -8,6 +8,7 @@ namespace ThemeSync {
 // Extracts the actual colorway (background vibe + up to 6 natural palette tones)
 // directly from the wallpaper thumbnail, writes KDE color scheme + kdeglobals via KConfig,
 // broadcasts a single PaletteChanged signal, and updates Konsole over async D-Bus.
-void applyFromImage(const QString &imagePath, bool syncKonsole = true);
+// Returns true on success, or false if the image could not be loaded.
+bool applyFromImage(const QString &imagePath, bool syncKonsole = true);
 
 } // namespace ThemeSync

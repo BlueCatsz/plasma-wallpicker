@@ -4,19 +4,21 @@
 #include <KWindowEffects>
 
 #include <QCryptographicHash>
-#include <QDBusInterface>
+#include <QDBusConnection>
+#include <QDBusMessage>
 #include <QDir>
-#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QImage>
+#include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
 #include <QRandomGenerator>
 #include <QRegion>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QThread>
 #include <QUrl>
@@ -79,7 +81,39 @@ QString lastSelectedPathFile() {
 }
 
 QString jsonEscape(const QString &s) {
-    return QString::fromUtf8(QJsonDocument(QJsonArray{s}).toJson(QJsonDocument::Compact)).mid(1).chopped(1);
+    QString out = QString::fromUtf8(QJsonDocument(QJsonArray{s}).toJson(QJsonDocument::Compact)).mid(1).chopped(1);
+    out.replace(QChar(0x2028), QStringLiteral("\\u2028"));
+    out.replace(QChar(0x2029), QStringLiteral("\\u2029"));
+    return out;
+}
+
+QStringList collectWallpaperFiles(const QString &rootDir) {
+    QStringList files;
+    QSet<QString> visitedDirs;
+    QStringList stack{rootDir};
+
+    while (!stack.isEmpty()) {
+        const QString dirPath = stack.takeLast();
+        const QString canon = QFileInfo(dirPath).canonicalFilePath();
+        if (canon.isEmpty() || visitedDirs.contains(canon))
+            continue;
+        visitedDirs.insert(canon);
+
+        const QDir dir(dirPath);
+        const auto entries = dir.entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+        for (const QFileInfo &fi : entries) {
+            if (fi.isDir()) {
+                stack.append(fi.filePath());
+            } else if (fi.isFile()) {
+                const QString ext = fi.suffix().toLower();
+                if (kVideoExts.contains(ext) || kImageExts.contains(ext)) {
+                    files.append(fi.filePath());
+                }
+            }
+        }
+    }
+    std::sort(files.begin(), files.end());
+    return files;
 }
 
 QString titleCase(const QString &raw) {
@@ -173,6 +207,13 @@ WallpaperController::WallpaperController(QObject *parent)
     m_previewTimer.setInterval(120);
     connect(&m_previewTimer, &QTimer::timeout, this, &WallpaperController::triggerCurrentPreview);
 
+    m_blurTimer.setSingleShot(true);
+    m_blurTimer.setInterval(60);
+    connect(&m_blurTimer, &QTimer::timeout, this, [this]() {
+        saveConfig();
+        applyBlurToPlasma();
+    });
+
     loadConfig();
     buildIndex();
     rebuildCategories();
@@ -195,6 +236,17 @@ WallpaperController::WallpaperController(QObject *parent)
     }
 }
 
+WallpaperController::~WallpaperController() {
+    m_previewTimer.stop();
+    if (m_blurTimer.isActive()) {
+        m_blurTimer.stop();
+        saveConfig();
+    }
+    m_cancelPreviews.store(true, std::memory_order_relaxed);
+    m_previewPool.clear();
+    m_previewPool.waitForDone();
+}
+
 void WallpaperController::loadConfig() {
     QDir().mkpath(configDirPath());
     m_cfg.wallpaperDir = QDir::homePath() + QStringLiteral("/.local/share/Wallpapers");
@@ -204,8 +256,13 @@ void WallpaperController::loadConfig() {
         const auto doc = QJsonDocument::fromJson(f.readAll());
         if (doc.isObject()) {
             const auto obj = doc.object();
-            if (obj.contains(QStringLiteral("wallpaper_dir")))
-                m_cfg.wallpaperDir = obj.value(QStringLiteral("wallpaper_dir")).toString();
+            if (obj.contains(QStringLiteral("wallpaper_dir"))) {
+                QString dir = obj.value(QStringLiteral("wallpaper_dir")).toString().trimmed();
+                if (dir.startsWith(QStringLiteral("~/")))
+                    dir = QDir::homePath() + dir.mid(1);
+                if (!dir.isEmpty())
+                    m_cfg.wallpaperDir = QDir::cleanPath(dir);
+            }
             if (obj.contains(QStringLiteral("notifications")))
                 m_cfg.notifications = obj.value(QStringLiteral("notifications")).toBool(false);
             if (obj.contains(QStringLiteral("sync_material_you")))
@@ -215,13 +272,13 @@ void WallpaperController::loadConfig() {
             if (obj.contains(QStringLiteral("animated_preview")))
                 m_cfg.animatedPreview = obj.value(QStringLiteral("animated_preview")).toBool(true);
             if (obj.contains(QStringLiteral("transition_duration_ms")))
-                m_cfg.transitionDurationMs = obj.value(QStringLiteral("transition_duration_ms")).toInt(1100);
+                m_cfg.transitionDurationMs = std::clamp(obj.value(QStringLiteral("transition_duration_ms")).toInt(1100), 300, 2500);
             if (obj.contains(QStringLiteral("backdrop_opacity")))
                 m_cfg.backdropOpacity = std::clamp(obj.value(QStringLiteral("backdrop_opacity")).toDouble(0.12), 0.0, 0.75);
             if (obj.contains(QStringLiteral("wallpaper_blur")))
                 m_cfg.wallpaperBlur = std::clamp(obj.value(QStringLiteral("wallpaper_blur")).toInt(20), 0, 64);
             if (obj.contains(QStringLiteral("target_screen")))
-                m_cfg.targetScreen = obj.value(QStringLiteral("target_screen")).toInt(0);
+                m_cfg.targetScreen = std::max(-1, obj.value(QStringLiteral("target_screen")).toInt(0));
             if (obj.value(QStringLiteral("icons")).isObject()) {
                 const auto ic = obj.value(QStringLiteral("icons")).toObject();
                 if (ic.contains(QStringLiteral("folder"))) m_cfg.iconFolder = ic.value(QStringLiteral("folder")).toString(m_cfg.iconFolder);
@@ -265,9 +322,10 @@ void WallpaperController::saveConfig() const {
         {QStringLiteral("target_screen"), m_cfg.targetScreen},
         {QStringLiteral("icons"), ic},
     };
-    QFile f(configFilePath());
-    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QSaveFile f(configFilePath());
+    if (f.open(QIODevice::WriteOnly)) {
         f.write(QJsonDocument(obj).toJson(QJsonDocument::Indented));
+        f.commit();
     }
 }
 
@@ -379,6 +437,7 @@ QPair<QString, QString> WallpaperController::classifyColor(const QString &imgPat
 
 bool WallpaperController::generateThumbnail(const QString &src, const QString &dest, bool isVideo) {
     QDir().mkpath(QFileInfo(dest).absolutePath());
+    const QString tmp = dest + QStringLiteral(".tmp.jpg");
     if (isVideo) {
         const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
         if (ffmpeg.isEmpty())
@@ -390,22 +449,38 @@ bool WallpaperController::generateThumbnail(const QString &src, const QString &d
                 QStringLiteral("-vframes"), QStringLiteral("1"),
                 QStringLiteral("-vf"), QStringLiteral("scale=-2:480:flags=lanczos"),
                 QStringLiteral("-q:v"), QStringLiteral("3"),
-                dest, QStringLiteral("-loglevel"), QStringLiteral("error")
+                tmp, QStringLiteral("-loglevel"), QStringLiteral("error")
             };
             const int rc = QProcess::execute(ffmpeg, args);
-            return rc == 0 && QFileInfo(dest).size() > 0;
+            return rc == 0 && QFileInfo(tmp).size() > 0;
         };
-        return run(QStringLiteral("1.5")) || run(QStringLiteral("0"));
+        if (run(QStringLiteral("1.5")) || run(QStringLiteral("0"))) {
+            QFile::remove(dest);
+            return QFile::rename(tmp, dest);
+        }
+        QFile::remove(tmp);
+        return false;
     }
 
-    QImage img(src);
+    QImageReader reader(src);
+    reader.setAutoTransform(true);
+    QImage img = reader.read();
     if (img.isNull())
         return false;
-    img = img.scaled(960, 480, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-    return img.save(dest, "JPEG", 88);
+    if (img.width() > 960 || img.height() > 480) {
+        img = img.scaled(960, 480, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+    if (img.save(tmp, "JPEG", 88) && QFileInfo(tmp).size() > 0) {
+        QFile::remove(dest);
+        return QFile::rename(tmp, dest);
+    }
+    QFile::remove(tmp);
+    return false;
 }
 
-bool WallpaperController::generateAnimatedPreview(const QString &src, const QString &dest) {
+bool WallpaperController::generateAnimatedPreview(const QString &src, const QString &dest, const std::atomic<bool> *cancelFlag) {
+    if (cancelFlag && cancelFlag->load(std::memory_order_relaxed))
+        return false;
     if (QFileInfo(dest).size() > 0)
         return true;
     const QString ffmpeg = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
@@ -414,6 +489,8 @@ bool WallpaperController::generateAnimatedPreview(const QString &src, const QStr
     QDir().mkpath(QFileInfo(dest).absolutePath());
     const QString tmp = dest + QStringLiteral(".tmp.webp");
     auto run = [&](const QString &ss) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed))
+            return false;
         QStringList args = {
             QStringLiteral("-y"), QStringLiteral("-ss"), ss,
             QStringLiteral("-t"), QStringLiteral("2.8"),
@@ -426,10 +503,25 @@ bool WallpaperController::generateAnimatedPreview(const QString &src, const QStr
             QStringLiteral("-loop"), QStringLiteral("0"),
             tmp, QStringLiteral("-loglevel"), QStringLiteral("error")
         };
-        const int rc = QProcess::execute(ffmpeg, args);
-        return rc == 0 && QFileInfo(tmp).size() > 0;
+        QProcess proc;
+        proc.start(ffmpeg, args);
+        if (!proc.waitForStarted(3000))
+            return false;
+        while (!proc.waitForFinished(50)) {
+            if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+                proc.kill();
+                proc.waitForFinished(300);
+                QFile::remove(tmp);
+                return false;
+            }
+        }
+        return proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0 && QFileInfo(tmp).size() > 0;
     };
     if (run(QStringLiteral("1.0")) || run(QStringLiteral("0.0"))) {
+        if (cancelFlag && cancelFlag->load(std::memory_order_relaxed)) {
+            QFile::remove(tmp);
+            return false;
+        }
         QFile::remove(dest);
         return QFile::rename(tmp, dest);
     }
@@ -461,16 +553,7 @@ void WallpaperController::buildIndex() {
         return;
     }
 
-    QStringList candidates;
-    QDirIterator it(m_cfg.wallpaperDir, QDir::Files, QDirIterator::Subdirectories);
-    while (it.hasNext()) {
-        const QString p = it.next();
-        const QString ext = QFileInfo(p).suffix().toLower();
-        if (kVideoExts.contains(ext) || kImageExts.contains(ext)) {
-            candidates.append(p);
-        }
-    }
-    std::sort(candidates.begin(), candidates.end());
+    const QStringList candidates = collectWallpaperFiles(m_cfg.wallpaperDir);
 
     const QString rootPath = rootDir.absolutePath();
     QList<WallpaperItem> indexed;
@@ -491,7 +574,7 @@ void WallpaperController::buildIndex() {
         if (found != existing.cend()
             && found->mtime == mtime
             && found->category == category
-            && QFileInfo::exists(found->thumb)) {
+            && QFileInfo(found->thumb).size() > 0) {
             WallpaperItem cached = *found;
             cached.previewUri = QFileInfo(cached.preview).size() > 0
                 ? QUrl::fromLocalFile(cached.preview).toString()
@@ -520,9 +603,17 @@ void WallpaperController::buildIndex() {
                 category = cleanCategoryName(relPath.section(QLatin1Char('/'), 0, 0));
             }
 
-            if (!QFileInfo::exists(thumbPath)) {
+            const QFileInfo thumbInfo(thumbPath);
+            const bool thumbStale = !thumbInfo.exists()
+                || thumbInfo.size() == 0
+                || thumbInfo.lastModified().toSecsSinceEpoch() < mtime;
+            if (thumbStale) {
                 if (!generateThumbnail(filePath, thumbPath, isVideo))
                     return std::nullopt;
+            }
+            const QFileInfo previewInfo(previewPath);
+            if (previewInfo.exists() && previewInfo.lastModified().toSecsSinceEpoch() < mtime) {
+                QFile::remove(previewPath);
             }
 
             const auto [bucket, accent] = classifyColor(thumbPath);
@@ -536,7 +627,7 @@ void WallpaperController::buildIndex() {
             item.title = titleCase(fi.completeBaseName());
             item.filename = fi.fileName();
             item.category = category;
-            item.kind = isVideo ? QStringLiteral("MP4") : QStringLiteral("IMG");
+            item.kind = isVideo ? ext.toUpper() : QStringLiteral("IMG");
             item.isVideo = isVideo;
             item.colorBucket = bucket;
             item.accent = accent;
@@ -565,9 +656,10 @@ void WallpaperController::buildIndex() {
         for (const auto &item : m_allItems) {
             arr.append(item.toJson());
         }
-        QFile out(indexFilePath());
-        if (out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        QSaveFile out(indexFilePath());
+        if (out.open(QIODevice::WriteOnly)) {
             out.write(QJsonDocument(arr).toJson(QJsonDocument::Compact));
+            out.commit();
         }
     }
 }
@@ -643,6 +735,7 @@ void WallpaperController::refilter() {
         m_filteredCache.append(item.toVariantMap());
     }
     m_currentIndex = m_filteredItems.isEmpty() ? 0 : static_cast<int>(m_filteredItems.size()) / 2;
+    ++m_modelRevision;
     emit wallpapersChanged();
     emit currentIndexChanged();
     m_previewTimer.start();
@@ -653,21 +746,25 @@ void WallpaperController::triggerInitialPreview() {
 }
 
 void WallpaperController::triggerCurrentPreview() {
-    if (m_filteredItems.isEmpty() || !m_cfg.animatedPreview)
+    if (m_filteredItems.isEmpty() || !m_cfg.animatedPreview || m_applying)
         return;
+    const int count = static_cast<int>(m_filteredItems.size());
     const int idx = m_currentIndex;
-    if (idx >= 0 && idx < m_filteredItems.size()) {
+    if (idx >= 0 && idx < count) {
         requestPreview(m_filteredItems[idx].path);
-        for (int n : {idx - 1, idx + 1}) {
-            if (n >= 0 && n < m_filteredItems.size()) {
-                requestPreview(m_filteredItems[n].path);
+        if (count > 1) {
+            const int prevIdx = (idx - 1 + count) % count;
+            const int nextIdx = (idx + 1) % count;
+            requestPreview(m_filteredItems[prevIdx].path);
+            if (nextIdx != prevIdx) {
+                requestPreview(m_filteredItems[nextIdx].path);
             }
         }
     }
 }
 
 void WallpaperController::requestPreview(const QString &itemPath) {
-    if (!m_cfg.animatedPreview)
+    if (!m_cfg.animatedPreview || m_applying || m_cancelPreviews.load(std::memory_order_relaxed))
         return;
 
     QString previewPath;
@@ -694,17 +791,21 @@ void WallpaperController::requestPreview(const QString &itemPath) {
         m_previewInflight.insert(itemPath);
     }
 
-    m_previewPool.start([this, itemPath, previewPath]() {
-        const bool ok = generateAnimatedPreview(itemPath, previewPath);
+    const uint64_t gen = m_previewGeneration.load(std::memory_order_relaxed);
+    m_previewPool.start([this, itemPath, previewPath, gen]() {
+        const bool ok = generateAnimatedPreview(itemPath, previewPath, &m_cancelPreviews);
         {
             QMutexLocker lock(&m_previewMutex);
             m_previewInflight.remove(itemPath);
         }
-        if (ok) {
+        if (ok && !m_cancelPreviews.load(std::memory_order_relaxed)
+            && m_previewGeneration.load(std::memory_order_relaxed) == gen) {
             const QString uri = QUrl::fromLocalFile(previewPath).toString();
             QMetaObject::invokeMethod(
                 this,
-                [this, itemPath, uri]() {
+                [this, itemPath, uri, gen]() {
+                    if (m_previewGeneration.load(std::memory_order_relaxed) != gen)
+                        return;
                     for (auto &it : m_allItems) {
                         if (it.path == itemPath) {
                             it.previewUri = uri;
@@ -750,17 +851,18 @@ void WallpaperController::applyPlasmaWallpaper(const WallpaperItem &item, const 
                    "  d[i].wallpaperPlugin = \"luisbocanegra.smart.video.wallpaper.reborn\";"
                    "}"
                    "d[i].currentConfigGroup = [\"Wallpaper\", \"luisbocanegra.smart.video.wallpaper.reborn\", \"General\"];"
-                   "d[i].writeConfig(\"BlurMode\", %4);"
-                   "d[i].writeConfig(\"BlurRadius\", %5);"
+                   "d[i].writeConfig(\"BlurMode\", %1);"
+                   "d[i].writeConfig(\"BlurRadius\", %2);"
                    "d[i].writeConfig(\"CrossfadeEnabled\", true);"
-                   "d[i].writeConfig(\"CrossfadeDuration\", %1);"
+                   "d[i].writeConfig(\"CrossfadeDuration\", %3);"
                    "d[i].writeConfig(\"LastVideoPosition\", 0);"
-                   "d[i].writeConfig(\"LastVideo\", %2);"
-                   "d[i].writeConfig(\"VideoUrls\", %3);")
-                   .arg(cfg.transitionDurationMs)
-                   .arg(jsonEscape(item.uri), jsonEscape(videoJson))
-                   .arg(blurMode)
-                   .arg(cfg.wallpaperBlur);
+                   "d[i].writeConfig(\"LastVideo\", %4);"
+                   "d[i].writeConfig(\"VideoUrls\", %5);")
+                   .arg(QString::number(blurMode),
+                        QString::number(cfg.wallpaperBlur),
+                        QString::number(cfg.transitionDurationMs),
+                        jsonEscape(item.uri),
+                        jsonEscape(videoJson));
     } else {
         wpJs = QStringLiteral(
                    "if (d[i].wallpaperPlugin !== \"org.kde.image\") {"
@@ -804,26 +906,38 @@ void WallpaperController::applyPlasmaWallpaper(const WallpaperItem &item, const 
                                "}")
                                .arg(screenCond, wpJs, kurveJs);
 
-    QDBusInterface plasma(
-        QStringLiteral("org.kde.plasmashell"),
-        QStringLiteral("/PlasmaShell"),
-        QStringLiteral("org.kde.PlasmaShell"),
-        QDBusConnection::sessionBus());
-    if (plasma.isValid()) {
-        plasma.call(QStringLiteral("evaluateScript"), script);
+    auto bus = QDBusConnection::sessionBus();
+    if (bus.isConnected()) {
+        QDBusMessage msg = QDBusMessage::createMethodCall(
+            QStringLiteral("org.kde.plasmashell"),
+            QStringLiteral("/PlasmaShell"),
+            QStringLiteral("org.kde.PlasmaShell"),
+            QStringLiteral("evaluateScript"));
+        msg << script;
+        bus.call(msg);
     }
 }
 
 void WallpaperController::applyByIndex(int idx) {
-    if (idx < 0 || idx >= m_filteredItems.size())
+    if (m_applying || idx < 0 || idx >= m_filteredItems.size())
         return;
+
+    m_applying = true;
+    m_previewTimer.stop();
+    if (m_blurTimer.isActive()) {
+        m_blurTimer.stop();
+        saveConfig();
+    }
+    m_cancelPreviews.store(true, std::memory_order_relaxed);
+    m_previewPool.clear();
 
     const WallpaperItem item = m_filteredItems[idx];
     emit requestClose();
 
-    QFile lastOut(lastSelectedPathFile());
-    if (lastOut.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    QSaveFile lastOut(lastSelectedPathFile());
+    if (lastOut.open(QIODevice::WriteOnly)) {
         lastOut.write(item.path.toUtf8());
+        lastOut.commit();
     }
 
     applyPlasmaWallpaper(item, m_cfg);
@@ -904,41 +1018,46 @@ void WallpaperController::setBackdropOpacity(double v) {
     }
 }
 
+void WallpaperController::applyBlurToPlasma() const {
+    const int v = m_cfg.wallpaperBlur;
+    const int blurMode = (v > 0) ? 4 : 5;
+    const QString screenCond = (m_cfg.targetScreen < 0)
+        ? QStringLiteral("true")
+        : QStringLiteral("d[i].screen === %1").arg(m_cfg.targetScreen);
+    const QString js = QStringLiteral(
+        "var d = desktops();"
+        "for (var i = 0; i < d.length; i++) {"
+        "  if (%1 && d[i].wallpaperPlugin === \"luisbocanegra.smart.video.wallpaper.reborn\") {"
+        "    d[i].currentConfigGroup = [\"Wallpaper\", \"luisbocanegra.smart.video.wallpaper.reborn\", \"General\"];"
+        "    d[i].writeConfig(\"BlurMode\", %2);"
+        "    d[i].writeConfig(\"BlurRadius\", %3);"
+        "  }"
+        "}")
+        .arg(screenCond, QString::number(blurMode), QString::number(v));
+
+    auto bus = QDBusConnection::sessionBus();
+    if (bus.isConnected()) {
+        QDBusMessage msg = QDBusMessage::createMethodCall(
+            QStringLiteral("org.kde.plasmashell"),
+            QStringLiteral("/PlasmaShell"),
+            QStringLiteral("org.kde.PlasmaShell"),
+            QStringLiteral("evaluateScript"));
+        msg << js;
+        bus.send(msg);
+    }
+}
+
 void WallpaperController::setWallpaperBlur(int v) {
     v = std::clamp(v, 0, 64);
     if (m_cfg.wallpaperBlur != v) {
         m_cfg.wallpaperBlur = v;
-        saveConfig();
         emit wallpaperBlurChanged();
-
-        const int blurMode = (v > 0) ? 4 : 5;
-        const QString screenCond = (m_cfg.targetScreen < 0)
-            ? QStringLiteral("true")
-            : QStringLiteral("d[i].screen === %1").arg(m_cfg.targetScreen);
-        const QString js = QStringLiteral(
-            "var d = desktops();"
-            "for (var i = 0; i < d.length; i++) {"
-            "  if (%1 && d[i].wallpaperPlugin === \"luisbocanegra.smart.video.wallpaper.reborn\") {"
-            "    d[i].currentConfigGroup = [\"Wallpaper\", \"luisbocanegra.smart.video.wallpaper.reborn\", \"General\"];"
-            "    d[i].writeConfig(\"BlurMode\", %2);"
-            "    d[i].writeConfig(\"BlurRadius\", %3);"
-            "  }"
-            "}")
-            .arg(screenCond)
-            .arg(blurMode)
-            .arg(v);
-        QDBusInterface plasma(
-            QStringLiteral("org.kde.plasmashell"),
-            QStringLiteral("/PlasmaShell"),
-            QStringLiteral("org.kde.PlasmaShell"),
-            QDBusConnection::sessionBus());
-        if (plasma.isValid()) {
-            plasma.asyncCall(QStringLiteral("evaluateScript"), js);
-        }
+        m_blurTimer.start();
     }
 }
 
 void WallpaperController::setTargetScreen(int v) {
+    v = std::max(-1, v);
     if (m_cfg.targetScreen != v) {
         m_cfg.targetScreen = v;
         saveConfig();
@@ -958,6 +1077,17 @@ QVariantMap WallpaperController::icons() const {
 }
 
 void WallpaperController::clearPreviewCache() {
+    m_previewTimer.stop();
+    m_previewGeneration.fetch_add(1, std::memory_order_relaxed);
+    m_cancelPreviews.store(true, std::memory_order_relaxed);
+    m_previewPool.clear();
+    m_previewPool.waitForDone();
+    {
+        QMutexLocker lock(&m_previewMutex);
+        m_previewInflight.clear();
+    }
+    m_cancelPreviews.store(false, std::memory_order_relaxed);
+
     QDir prevDir(previewsDirPath());
     for (const QString &f : prevDir.entryList(QDir::Files)) {
         prevDir.remove(f);
@@ -973,15 +1103,21 @@ void WallpaperController::clearPreviewCache() {
 }
 
 void WallpaperController::selectRandom() {
-    if (m_filteredItems.isEmpty())
+    const int count = static_cast<int>(m_filteredItems.size());
+    if (count == 0)
         return;
-    const int idx = QRandomGenerator::global()->bounded(static_cast<int>(m_filteredItems.size()));
+    int idx = 0;
+    if (count > 1) {
+        idx = QRandomGenerator::global()->bounded(count - 1);
+        if (idx >= m_currentIndex)
+            ++idx;
+    }
     setCurrentIndex(idx);
     applyByIndex(idx);
 }
 
 void WallpaperController::chooseFolder() {
-    if (m_pickingFolder)
+    if (m_pickingFolder || m_applying)
         return;
 
     QString bin = QStandardPaths::findExecutable(QStringLiteral("kdialog"));
@@ -992,7 +1128,10 @@ void WallpaperController::chooseFolder() {
         bin = QStandardPaths::findExecutable(QStringLiteral("zenity"));
         if (bin.isEmpty())
             return;
-        args = {QStringLiteral("--file-selection"), QStringLiteral("--directory"), QStringLiteral("--title=Select Wallpaper Folder"), QStringLiteral("--filename=") + m_cfg.wallpaperDir + QLatin1Char('/')};
+        QString startDir = m_cfg.wallpaperDir;
+        if (!startDir.endsWith(QLatin1Char('/')))
+            startDir += QLatin1Char('/');
+        args = {QStringLiteral("--file-selection"), QStringLiteral("--directory"), QStringLiteral("--title=Select Wallpaper Folder"), QStringLiteral("--filename=") + startDir};
     }
 
     m_pickingFolder = true;
@@ -1001,11 +1140,22 @@ void WallpaperController::chooseFolder() {
     auto *proc = new QProcess(this);
     connect(proc, &QProcess::finished, this, [this, proc](int exitCode, QProcess::ExitStatus exitStatus) {
         const QString chosen = (exitStatus == QProcess::NormalExit && exitCode == 0)
-            ? QString::fromUtf8(proc->readAllStandardOutput()).trimmed()
+            ? QDir::cleanPath(QString::fromUtf8(proc->readAllStandardOutput()).trimmed())
             : QString();
         proc->deleteLater();
 
         if (!chosen.isEmpty() && QDir(chosen).exists()) {
+            m_previewTimer.stop();
+            m_previewGeneration.fetch_add(1, std::memory_order_relaxed);
+            m_cancelPreviews.store(true, std::memory_order_relaxed);
+            m_previewPool.clear();
+            m_previewPool.waitForDone();
+            {
+                QMutexLocker lock(&m_previewMutex);
+                m_previewInflight.clear();
+            }
+            m_cancelPreviews.store(false, std::memory_order_relaxed);
+
             m_cfg.wallpaperDir = chosen;
             saveConfig();
             emit wallpaperDirChanged();
@@ -1026,7 +1176,9 @@ void WallpaperController::chooseFolder() {
         emit pickingFolderChanged();
     });
 
-    connect(proc, &QProcess::errorOccurred, this, [this, proc]() {
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError err) {
+        if (err != QProcess::FailedToStart)
+            return;
         proc->deleteLater();
         m_pickingFolder = false;
         emit pickingFolderChanged();

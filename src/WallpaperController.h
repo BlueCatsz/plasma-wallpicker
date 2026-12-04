@@ -10,6 +10,9 @@
 #include <QVariantList>
 #include <QWindow>
 
+#include <atomic>
+#include <cstdint>
+
 struct WallpickerConfig {
     QString wallpaperDir;
     bool notifications = false;
@@ -54,6 +57,7 @@ class WallpaperController : public QObject {
 
     Q_PROPERTY(QVariantList wallpapers READ wallpapers NOTIFY wallpapersChanged)
     Q_PROPERTY(int wallpaperCount READ wallpaperCount NOTIFY wallpapersChanged)
+    Q_PROPERTY(int modelRevision READ modelRevision NOTIFY wallpapersChanged)
     Q_PROPERTY(QStringList categories READ categories NOTIFY categoriesChanged)
     Q_PROPERTY(bool hasCategories READ hasCategories NOTIFY hasCategoriesChanged)
     Q_PROPERTY(QVariantList colorBuckets READ colorBuckets CONSTANT)
@@ -75,9 +79,11 @@ class WallpaperController : public QObject {
 
 public:
     explicit WallpaperController(QObject *parent = nullptr);
+    ~WallpaperController() override;
 
     const QVariantList &wallpapers() const { return m_filteredCache; }
     int wallpaperCount() const { return static_cast<int>(m_filteredItems.size()); }
+    int modelRevision() const { return m_modelRevision; }
     Q_INVOKABLE QVariantMap itemAt(int index) const;
     QStringList categories() const { return m_categories; }
     bool hasCategories() const { return m_categories.size() > 1; }
@@ -154,11 +160,12 @@ private:
     void rebuildCategories();
     void refilter();
     void triggerCurrentPreview();
+    void applyBlurToPlasma() const;
 
     static QString cleanCategoryName(const QString &folderName);
     static QPair<QString, QString> classifyColor(const QString &imgPath);
     static bool generateThumbnail(const QString &src, const QString &dest, bool isVideo);
-    static bool generateAnimatedPreview(const QString &src, const QString &dest);
+    static bool generateAnimatedPreview(const QString &src, const QString &dest, const std::atomic<bool> *cancelFlag = nullptr);
     static void applyPlasmaWallpaper(const WallpaperItem &item, const WallpickerConfig &cfg);
 
     WallpickerConfig m_cfg;
@@ -172,10 +179,15 @@ private:
     QString m_selectedColor = QStringLiteral("all");
     QString m_searchQuery;
     int m_currentIndex = 0;
+    int m_modelRevision = 0;
     bool m_pickingFolder = false;
+    bool m_applying = false;
 
     QTimer m_previewTimer;
-    QThreadPool m_previewPool;
+    QTimer m_blurTimer;
+    std::atomic<bool> m_cancelPreviews{false};
+    std::atomic<uint64_t> m_previewGeneration{0};
     QMutex m_previewMutex;
     QSet<QString> m_previewInflight;
+    QThreadPool m_previewPool; // Declared last so workers join before mutex/inflight are destroyed
 };

@@ -40,7 +40,7 @@
 
 ### Arch / CachyOS
 ```bash
-sudo pacman -S cmake ninja qt6-declarative qt6-shadertools layer-shell-qt kwindowsystem kconfig kirigami ffmpeg kdialog
+sudo pacman -S cmake ninja qt6-declarative qt6-imageformats qt6-shadertools layer-shell-qt kwindowsystem kconfig kirigami ffmpeg kdialog
 ```
 
 Optional Plasma 6 integrations:

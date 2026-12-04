@@ -16,9 +16,10 @@ void main() {
     vec4 tex = texture(source, qt_TexCoord0);
     vec2 p = qt_TexCoord0 - vec2(0.5, 0.5);
     p.x *= aspect;
-    float maxR = length(vec2(0.5 * aspect, 0.5)) + softness;
+    float s = max(softness, 0.0001);
+    float maxR = length(vec2(0.5 * aspect, 0.5)) + s;
     float r = progress * maxR;
     float dist = length(p);
-    float mask = 1.0 - smoothstep(r - softness, r, dist);
+    float mask = 1.0 - smoothstep(r - s, r, dist);
     fragColor = tex * mask * qt_Opacity;
 }
