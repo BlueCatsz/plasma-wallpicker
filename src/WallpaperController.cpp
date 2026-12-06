@@ -30,6 +30,8 @@
 
 namespace {
 
+constexpr int kColorClassifyVersion = 2;
+
 const QSet<QString> kVideoExts = {
     QStringLiteral("mp4"), QStringLiteral("mkv"), QStringLiteral("webm"), QStringLiteral("mov")
 };
@@ -165,6 +167,7 @@ QJsonObject WallpaperItem::toJson() const {
         {QStringLiteral("colorBucket"), colorBucket},
         {QStringLiteral("accent"), accent},
         {QStringLiteral("mtime"), mtime},
+        {QStringLiteral("cv"), kColorClassifyVersion},
     };
 }
 
@@ -359,13 +362,20 @@ QPair<QString, QString> WallpaperController::classifyColor(const QString &imgPat
         double r = 0.0;
         double g = 0.0;
         double b = 0.0;
+        int count = 0;
     };
     std::array<HueBin, 36> bins{}; // 10 degrees per hue bin
     int visiblePixels = 0;
     int chromaticPixels = 0;
 
+    const int xMin = img.width() / 5;
+    const int xMax = (img.width() * 4) / 5;
+    const int yMin = img.height() / 5;
+    const int yMax = (img.height() * 4) / 5;
+
     for (int y = 0; y < img.height(); ++y) {
         const auto *line = reinterpret_cast<const QRgb *>(img.constScanLine(y));
+        const bool inCenterY = (y >= yMin && y <= yMax);
         for (int x = 0; x < img.width(); ++x) {
             const int r = qRed(line[x]);
             const int g = qGreen(line[x]);
@@ -376,20 +386,24 @@ QPair<QString, QString> WallpaperController::classifyColor(const QString &imgPat
             if (v < 0.08f)
                 continue;
             visiblePixels++;
-            if (h < 0.0f || s < 0.16f || v < 0.14f)
+            if (h < 0.0f || s < 0.14f || v < 0.12f)
                 continue;
             chromaticPixels++;
             const int binIdx = std::clamp(static_cast<int>(h * 36.0f), 0, 35);
-            const double w = std::pow(static_cast<double>(s), 1.6) * (0.35 + 0.65 * static_cast<double>(v));
+            const double centerWeight = (inCenterY && x >= xMin && x <= xMax) ? 1.35 : 1.0;
+            const double w = std::pow(static_cast<double>(s), 2.4)
+                * (0.25 + 0.75 * static_cast<double>(v))
+                * centerWeight;
             bins[binIdx].weight += w;
             bins[binIdx].r += r * w;
             bins[binIdx].g += g * w;
             bins[binIdx].b += b * w;
+            bins[binIdx].count++;
         }
     }
 
-    // If >82% of visible pixels are neutral/monochrome/dark-gray, keep clean monochrome silver
-    if (visiblePixels == 0 || chromaticPixels < std::max(24, visiblePixels * 18 / 100)) {
+    // If >88% of visible pixels are neutral/monochrome/dark-gray, keep clean monochrome silver
+    if (visiblePixels == 0 || chromaticPixels < std::max(24, visiblePixels * 12 / 100)) {
         return {QStringLiteral("neutral"), QStringLiteral("#C8D0DC")};
     }
 
@@ -398,10 +412,13 @@ QPair<QString, QString> WallpaperController::classifyColor(const QString &imgPat
     for (int i = 0; i < 36; ++i) {
         // Smooth over adjacent hue neighbors to avoid bin-boundary splitting
         const double smoothed = bins[i].weight + 0.35 * (bins[(i + 35) % 36].weight + bins[(i + 1) % 36].weight);
-        if (smoothed > bestWeight && bins[i].weight > 0.0) {
+        if (smoothed > bestWeight && bins[i].weight > 0.0 && bins[i].count >= 6) {
             bestWeight = smoothed;
             bestBin = i;
         }
+    }
+    if (bestWeight < 0.0) {
+        return {QStringLiteral("neutral"), QStringLiteral("#C8D0DC")};
     }
 
     const HueBin &win = bins[bestBin];
@@ -412,12 +429,20 @@ QPair<QString, QString> WallpaperController::classifyColor(const QString &imgPat
 
     int hDeg = 0, s = 0, v = 0;
     bestColor.getHsv(&hDeg, &s, &v);
-    const QString accentHex = bestColor.name();
+    if (s < 36 || hDeg < 0) {
+        return {QStringLiteral("neutral"), QStringLiteral("#C8D0DC")};
+    }
+
+    // Lift very dark accents for legible card borders, halos, and Kurve bars
+    float fh = 0.0f, fs = 0.0f, fl = 0.0f;
+    bestColor.getHslF(&fh, &fs, &fl);
+    const QColor displayAccent = (fh >= 0.0f)
+        ? QColor::fromHslF(fh, std::clamp(fs, 0.36f, 0.88f), std::clamp(fl, 0.52f, 0.74f))
+        : bestColor;
+    const QString accentHex = displayAccent.name();
 
     QString bucket = QStringLiteral("pink");
-    if (s < 42 || hDeg < 0) {
-        bucket = QStringLiteral("neutral");
-    } else if (hDeg < 15 || hDeg >= 342) {
+    if (hDeg < 15 || hDeg >= 342) {
         bucket = QStringLiteral("red");
     } else if (hDeg < 40) {
         bucket = QStringLiteral("orange");
@@ -540,7 +565,10 @@ void WallpaperController::buildIndex() {
         const auto doc = QJsonDocument::fromJson(idxFile.readAll());
         if (doc.isArray()) {
             for (const auto &v : doc.array()) {
-                WallpaperItem it = WallpaperItem::fromJson(v.toObject());
+                const QJsonObject obj = v.toObject();
+                if (obj.value(QStringLiteral("cv")).toInt(1) != kColorClassifyVersion)
+                    continue;
+                WallpaperItem it = WallpaperItem::fromJson(obj);
                 if (!it.path.isEmpty())
                     existing.insert(it.path, it);
             }

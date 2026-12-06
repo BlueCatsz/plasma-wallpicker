@@ -4,10 +4,9 @@
 
 namespace ThemeSync {
 
-// Pure C++20 multi-color wallpaper colorway engine (6-cluster K-Means++).
-// Extracts the actual colorway (background vibe + up to 6 natural palette tones)
-// directly from the wallpaper thumbnail, writes KDE color scheme + kdeglobals via KConfig,
-// broadcasts a single PaletteChanged signal, and updates Konsole over async D-Bus.
+// Pure C++20 multi-color wallpaper colorway engine (hue-stratified standout accents + semantic ANSI synthesis).
+// Extracts focal accents and atmospheric background from the wallpaper thumbnail, writes KDE Plasma 6
+// color schemes + kdeglobals via KConfig, broadcasts notifyChange, and syncs Konsole over D-Bus.
 // Returns true on success, or false if the image could not be loaded.
 bool applyFromImage(const QString &imagePath, bool syncKonsole = true);
 

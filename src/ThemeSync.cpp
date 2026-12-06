@@ -25,33 +25,8 @@
 
 namespace {
 
-struct RgbF {
-    double r = 0.0;
-    double g = 0.0;
-    double b = 0.0;
-};
-
-struct Cluster {
-    RgbF center;
-    int count = 0;
-    QColor color;
-    double hue = 0.0;
-    double sat = 0.0;
-    double light = 0.0;
-    double score = 0.0;
-};
-
 QString rgbStr(const QColor &c) {
     return QStringLiteral("%1,%2,%3").arg(c.red()).arg(c.green()).arg(c.blue());
-}
-
-double distSq(const RgbF &a, const RgbF &b) {
-    // Perceptually weighted RGB distance (redmean approximation)
-    const double rMean = 0.5 * (a.r + b.r);
-    const double dr = a.r - b.r;
-    const double dg = a.g - b.g;
-    const double db = a.b - b.b;
-    return (2.0 + rMean / 256.0) * dr * dr + 4.0 * dg * dg + (2.0 + (255.0 - rMean) / 256.0) * db * db;
 }
 
 QColor blendRgb(const QColor &base, const QColor &tint, double t) {
@@ -62,139 +37,338 @@ QColor blendRgb(const QColor &base, const QColor &tint, double t) {
         std::clamp(qRound(base.blue() * (1.0 - t) + tint.blue() * t), 0, 255));
 }
 
-QColor makeReadableTone(const QColor &raw, double minL, double maxL, double maxSat) {
+QColor makeReadableTone(const QColor &raw, double minL, double maxL, double minSat, double maxSat) {
     float h = 0.0f, s = 0.0f, l = 0.0f;
     raw.getHslF(&h, &s, &l);
     if (h < 0.0f || s < 0.05f) {
         const int g = std::clamp(qRound(std::clamp(static_cast<double>(l), minL, maxL) * 255.0), 0, 255);
         return QColor(g, g, std::min(255, g + 6));
     }
-    // Preserve the wallpaper's natural saturation feel (never force muted sage into neon!)
-    const double outS = std::clamp(static_cast<double>(s) * 1.08, 0.05, maxSat);
+    const double outS = std::clamp(static_cast<double>(s) * 1.18, minSat, maxSat);
     const double outL = std::clamp(static_cast<double>(l), minL, maxL);
     return QColor::fromHslF(h, static_cast<float>(outS), static_cast<float>(outL));
 }
 
-// Deterministic K-Means++ (K=6) on a 64x64 image -> extracts the wallpaper's real multi-color colorway in ~1.5ms
-std::vector<Cluster> extractColorway(const QString &imagePath, QColor &outDarkVibe) {
-    outDarkVibe = QColor(16, 18, 23);
+double hueDistanceDeg(double a, double b) {
+    const double d = std::abs(a - b);
+    return std::min(d, 360.0 - d);
+}
 
-    QImage img(imagePath);
-    if (img.isNull())
-        return {};
+struct HueMode {
+    QColor color;
+    double hue = 0.0;
+    double sat = 0.0;
+    double light = 0.0;
+    double areaFrac = 0.0;
+    double score = 0.0;
+    int count = 0;
+};
 
-    img = img.scaled(64, 64, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
-              .convertToFormat(QImage::Format_RGB32);
+struct ColorwayResult {
+    QColor avgVibe{16, 18, 23};
+    QColor darkAnchor{16, 18, 23};
+    std::vector<HueMode> modes; // Ordered by standout salience, hue-diverse
+    bool isMonochrome = true;
+};
 
-    std::vector<RgbF> pixels;
-    pixels.reserve(64 * 64);
+// Hue-stratified standout colorway extractor (~1.5ms on 64x64):
+// Preserves minority focal accents (e.g. cherry blossoms, red umbrella, foliage)
+// even when 80%+ of the wallpaper is misty blue/grey or monochrome.
+ColorwayResult extractColorway(const QImage &srcImg) {
+    ColorwayResult res;
+    if (srcImg.isNull())
+        return res;
 
+    const QImage img = srcImg.scaled(64, 64, Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                             .convertToFormat(QImage::Format_RGB32);
+
+    struct HueBin {
+        double weight = 0.0;
+        double sumR = 0.0;
+        double sumG = 0.0;
+        double sumB = 0.0;
+        int count = 0;
+    };
+    std::array<HueBin, 36> bins{};
     double avgR = 0.0, avgG = 0.0, avgB = 0.0;
+    double darkSumR = 0.0, darkSumG = 0.0, darkSumB = 0.0, darkWeight = 0.0;
+    int totalPx = 0;
+    int chromaticPx = 0;
+
     for (int y = 0; y < img.height(); ++y) {
         const auto *line = reinterpret_cast<const QRgb *>(img.constScanLine(y));
         for (int x = 0; x < img.width(); ++x) {
             const double r = qRed(line[x]);
             const double g = qGreen(line[x]);
             const double b = qBlue(line[x]);
-            pixels.push_back({r, g, b});
             avgR += r;
             avgG += g;
             avgB += b;
+            totalPx++;
+
+            QColor c(static_cast<int>(r), static_cast<int>(g), static_cast<int>(b));
+            float h = 0.0f, s = 0.0f, v = 0.0f;
+            c.getHsvF(&h, &s, &v);
+
+            // Track dark atmospheric anchor
+            if (v <= 0.45f) {
+                const double dw = 0.35 + static_cast<double>(s);
+                darkSumR += r * dw;
+                darkSumG += g * dw;
+                darkSumB += b * dw;
+                darkWeight += dw;
+            }
+
+            if (h < 0.0f || s < 0.14f || v < 0.10f)
+                continue;
+
+            chromaticPx++;
+            const int binIdx = std::clamp(static_cast<int>(h * 36.0f), 0, 35);
+            const double w = std::pow(static_cast<double>(s), 1.6) * (0.35 + 0.65 * static_cast<double>(v));
+            bins[binIdx].weight += w;
+            bins[binIdx].sumR += r * w;
+            bins[binIdx].sumG += g * w;
+            bins[binIdx].sumB += b * w;
+            bins[binIdx].count++;
         }
     }
-    if (pixels.empty())
-        return {};
+    if (totalPx == 0)
+        return res;
 
-    const double invN = 1.0 / static_cast<double>(pixels.size());
-    outDarkVibe = QColor(qRound(avgR * invN), qRound(avgG * invN), qRound(avgB * invN));
+    const double invN = 1.0 / static_cast<double>(totalPx);
+    res.avgVibe = QColor(qRound(avgR * invN), qRound(avgG * invN), qRound(avgB * invN));
+    res.darkAnchor = (darkWeight > 0.0)
+        ? QColor(qRound(darkSumR / darkWeight), qRound(darkSumG / darkWeight), qRound(darkSumB / darkWeight))
+        : res.avgVibe;
 
-    constexpr int K = 6;
-    std::array<RgbF, K> centers{};
-    // Deterministic farthest-point seeding (K-Means++ deterministic variant)
-    // Seed from the true center pixel (w/2, h/2) rather than the left-edge midpoint.
-    const size_t centerIdx = static_cast<size_t>(img.height() / 2) * static_cast<size_t>(img.width())
-        + static_cast<size_t>(img.width() / 2);
-    centers[0] = pixels[std::min(centerIdx, pixels.size() - 1)];
-    std::vector<double> minDist(pixels.size(), 1e18);
+    // Determine dominant background hue so contrasting focal elements get a salience boost
+    float bgH = 0.0f, bgS = 0.0f, bgV = 0.0f;
+    res.avgVibe.getHsvF(&bgH, &bgS, &bgV);
+    const double bgHueDeg = (bgH < 0.0f) ? -1.0 : static_cast<double>(bgH) * 360.0;
 
-    for (int c = 1; c < K; ++c) {
-        double bestD = -1.0;
-        size_t bestIdx = 0;
-        for (size_t i = 0; i < pixels.size(); ++i) {
-            const double d = distSq(pixels[i], centers[c - 1]);
-            if (d < minDist[i])
-                minDist[i] = d;
-            if (minDist[i] > bestD) {
-                bestD = minDist[i];
-                bestIdx = i;
-            }
-        }
-        centers[c] = pixels[bestIdx];
-    }
+    // Monochrome if fewer than 1.5% of pixels have meaningful chroma
+    res.isMonochrome = (chromaticPx < std::max(40, totalPx * 15 / 1000));
+    if (res.isMonochrome)
+        return res;
 
-    std::vector<int> assign(pixels.size(), 0);
-    for (int iter = 0; iter < 8; ++iter) {
-        std::array<RgbF, K> sums{};
-        std::array<int, K> counts{};
-        for (size_t i = 0; i < pixels.size(); ++i) {
-            int bestC = 0;
-            double bestD = distSq(pixels[i], centers[0]);
-            for (int c = 1; c < K; ++c) {
-                const double d = distSq(pixels[i], centers[c]);
-                if (d < bestD) {
-                    bestD = d;
-                    bestC = c;
-                }
-            }
-            assign[i] = bestC;
-            sums[bestC].r += pixels[i].r;
-            sums[bestC].g += pixels[i].g;
-            sums[bestC].b += pixels[i].b;
-            counts[bestC]++;
-        }
-        for (int c = 0; c < K; ++c) {
-            if (counts[c] > 0) {
-                centers[c] = {
-                    sums[c].r / counts[c],
-                    sums[c].g / counts[c],
-                    sums[c].b / counts[c],
-                };
-            }
-        }
-    }
-
-    std::array<int, K> finalCounts{};
-    for (int a : assign)
-        finalCounts[a]++;
-
-    std::vector<Cluster> clusters;
-    clusters.reserve(K);
-    for (int c = 0; c < K; ++c) {
-        if (finalCounts[c] == 0)
+    std::vector<HueMode> candidates;
+    for (int i = 0; i < 36; ++i) {
+        if (bins[i].count < 8 || bins[i].weight <= 0.0)
             continue;
-        Cluster cl;
-        cl.center = centers[c];
-        cl.count = finalCounts[c];
-        cl.color = QColor(
-            std::clamp(qRound(centers[c].r), 0, 255),
-            std::clamp(qRound(centers[c].g), 0, 255),
-            std::clamp(qRound(centers[c].b), 0, 255));
-        float h = 0.0f, s = 0.0f, l = 0.0f;
-        cl.color.getHslF(&h, &s, &l);
-        cl.hue = (h < 0.0f) ? 0.0 : static_cast<double>(h) * 360.0;
-        cl.sat = static_cast<double>(s);
-        cl.light = static_cast<double>(l);
-        // Balance area prominence + natural visual presence without exaggerating tiny noise
-        const double areaFrac = static_cast<double>(cl.count) / static_cast<double>(pixels.size());
-        const double lumFactor = (cl.light < 0.08 || cl.light > 0.94) ? 0.25 : 1.0;
-        cl.score = std::pow(areaFrac, 0.55) * (0.25 + cl.sat * 1.45) * lumFactor;
-        clusters.push_back(cl);
+        // Merge immediate neighbor contribution to stabilize bin centers
+        double wTotal = bins[i].weight;
+        double rTotal = bins[i].sumR;
+        double gTotal = bins[i].sumG;
+        double bTotal = bins[i].sumB;
+        int cTotal = bins[i].count;
+        for (int off : {-1, 1}) {
+            const int nb = (i + off + 36) % 36;
+            if (bins[nb].count > 0) {
+                wTotal += 0.35 * bins[nb].weight;
+                rTotal += 0.35 * bins[nb].sumR;
+                gTotal += 0.35 * bins[nb].sumG;
+                bTotal += 0.35 * bins[nb].sumB;
+                cTotal += static_cast<int>(0.35 * bins[nb].count);
+            }
+        }
+        const QColor col(
+            std::clamp(qRound(rTotal / wTotal), 0, 255),
+            std::clamp(qRound(gTotal / wTotal), 0, 255),
+            std::clamp(qRound(bTotal / wTotal), 0, 255));
+        float ch = 0.0f, cs = 0.0f, cl = 0.0f;
+        col.getHslF(&ch, &cs, &cl);
+        if (ch < 0.0f || cs < 0.12f)
+            continue;
+
+        HueMode m;
+        m.color = col;
+        m.hue = static_cast<double>(ch) * 360.0;
+        m.sat = static_cast<double>(cs);
+        m.light = static_cast<double>(cl);
+        m.count = cTotal;
+        m.areaFrac = static_cast<double>(cTotal) * invN;
+
+        const double lumFactor = (m.light < 0.08 || m.light > 0.92) ? 0.35 : 1.0;
+        // Sublinear area exponent lets 2-5% focal elements compete against 75% mist/sky
+        const double areaScore = std::pow(std::min(m.areaFrac, 0.45), 0.30);
+        const double satScore = std::pow(m.sat, 1.35);
+        double contrastBonus = 1.0;
+        if (bgHueDeg >= 0.0 && bgS >= 0.08f) {
+            const double hd = hueDistanceDeg(m.hue, bgHueDeg);
+            contrastBonus = 1.0 + 1.15 * (hd / 180.0);
+        }
+        m.score = areaScore * satScore * lumFactor * contrastBonus;
+        candidates.push_back(m);
     }
 
-    std::sort(clusters.begin(), clusters.end(), [](const Cluster &a, const Cluster &b) {
+    std::sort(candidates.begin(), candidates.end(), [](const HueMode &a, const HueMode &b) {
         return a.score > b.score;
     });
-    return clusters;
+
+    // Greedy NMS: pick hue-diverse modes (>= 36 deg apart) first
+    for (const auto &cand : candidates) {
+        bool tooClose = false;
+        for (const auto &picked : res.modes) {
+            if (hueDistanceDeg(cand.hue, picked.hue) < 36.0) {
+                tooClose = true;
+                break;
+            }
+        }
+        if (!tooClose) {
+            res.modes.push_back(cand);
+            if (res.modes.size() >= 6)
+                break;
+        }
+    }
+    if (res.modes.empty())
+        res.isMonochrome = true;
+    return res;
+}
+
+QColor shiftTone(const QColor &raw, double hueDeltaDeg, double minL, double maxL, double satScale, double minSat, double maxSat) {
+    float h = 0.0f, s = 0.0f, l = 0.0f;
+    raw.getHslF(&h, &s, &l);
+    if (h < 0.0f) {
+        const int g = std::clamp(qRound(std::clamp(static_cast<double>(l), minL, maxL) * 255.0), 0, 255);
+        return QColor(g, g, g);
+    }
+    double deg = static_cast<double>(h) * 360.0 + hueDeltaDeg;
+    deg = std::fmod(deg, 360.0);
+    if (deg < 0.0)
+        deg += 360.0;
+    if (deg >= 360.0)
+        deg = 0.0;
+    const double outS = std::clamp(static_cast<double>(s) * satScale, minSat, maxSat);
+    const double outL = std::clamp(static_cast<double>(l), minL, maxL);
+    return QColor::fromHslF(static_cast<float>(deg / 360.0), static_cast<float>(outS), static_cast<float>(outL));
+}
+
+// Build a 6-color Konsole palette (Color1..Color6) strictly faithful to the wallpaper's actual colors:
+// - Never injects unrelated rainbow hues (e.g. no random green/pink on a blue+gold wallpaper).
+// - Spreads real standout focal colors (e.g. sakura pink, foliage green, gold, peach) across
+//   the most visible terminal roles (Color4=Hardware, Color2=Desktop, Color5=System, Color6=Frame/ASCII).
+// - For monochrome/B&W wallpapers, pairs crisp lunar silver/slate tones with tasteful moonlight accents.
+std::array<QColor, 6> buildWallpaperPalette(const ColorwayResult &cw) {
+    // 1. Monochrome / Black & White fallback: sleek silver/pearl + tasteful moonlight (or warm champagne) accents
+    if (cw.isMonochrome || cw.modes.empty()) {
+        const bool warmBw = (cw.avgVibe.red() > cw.avgVibe.blue() + 6);
+        if (warmBw) {
+            return {
+                QColor(224, 184, 120), // Color1: soft champagne gold accent
+                QColor(228, 221, 210), // Color2: warm ivory
+                QColor(201, 184, 158), // Color3: warm sand
+                QColor(212, 155, 106), // Color4: muted amber accent
+                QColor(184, 168, 148), // Color5: warm stone
+                QColor(204, 194, 178), // Color6: soft parchment
+            };
+        }
+        return {
+            QColor(137, 180, 250), // Color1: moonlight ice-blue accent
+            QColor(214, 222, 235), // Color2: crisp lunar silver
+            QColor(184, 199, 222), // Color3: cool pearl
+            QColor(116, 199, 236), // Color4: glacial cyan accent
+            QColor(154, 174, 209), // Color5: soft steel-blue
+            QColor(178, 192, 214), // Color6: mist silver-blue
+        };
+    }
+
+    // Helper: pick readable vivid & light variations of a real extracted mode
+    auto vivid = [](const QColor &c) { return makeReadableTone(c, 0.58, 0.72, 0.42, 0.84); };
+    auto bright = [](const QColor &c) { return shiftTone(c, 0.0, 0.72, 0.82, 0.95, 0.34, 0.76); };
+    auto deep = [](const QColor &c) { return shiftTone(c, 0.0, 0.54, 0.64, 1.15, 0.42, 0.84); };
+
+    const size_t n = cw.modes.size();
+
+    // 2. Single-hue (monochromatic color) wallpaper -> tonal steps + gentle analogous (+/-18 deg) + pearl tint
+    if (n == 1) {
+        const QColor m0 = cw.modes[0].color;
+        return {
+            vivid(m0),                                             // Color1: vivid primary
+            shiftTone(m0, +18.0, 0.68, 0.78, 1.05, 0.38, 0.80),    // Color2: lighter analogous +
+            shiftTone(m0, 0.0, 0.80, 0.86, 0.55, 0.24, 0.48),      // Color3: bright tinted pearl
+            deep(m0),                                              // Color4: rich primary
+            shiftTone(m0, -18.0, 0.66, 0.76, 1.08, 0.40, 0.82),    // Color5: analogous -
+            bright(m0),                                            // Color6: bright primary highlight
+        };
+    }
+
+    // 3. Two real hue families (e.g. Blue + Gold, Blue + Peach, Red + Blue)
+    if (n == 2) {
+        const QColor m0 = cw.modes[0].color;
+        const QColor m1 = cw.modes[1].color;
+        return {
+            vivid(m1),                                             // Color1: standout focal accent
+            bright(m1),                                            // Color2 (Desktop): bright focal accent
+            shiftTone(m1, +8.0, 0.76, 0.84, 0.80, 0.30, 0.68),     // Color3: soft highlight of focal accent
+            vivid(m0),                                             // Color4 (Hardware): primary wallpaper color
+            shiftTone(m0, +14.0, 0.68, 0.78, 1.00, 0.36, 0.78),    // Color5 (System): lighter primary variant
+            bright(m0),                                            // Color6 (Frame/ASCII): bright primary
+        };
+    }
+
+    // 4. Three or more real hue families (e.g. Sakura Pink + Foliage Green + Misty Blue)
+    // Place each real mode into the ANSI slot closest to its natural hue, then fill any unassigned slots
+    // strictly with tonal variants of the wallpaper's OWN extracted modes (never foreign rainbow hues!).
+    constexpr std::array<double, 6> kAnsiHues = {355.0, 142.0, 44.0, 214.0, 308.0, 182.0};
+    constexpr std::array<double, 6> kMaxMatch = {42.0, 50.0, 38.0, 45.0, 48.0, 38.0};
+
+    std::array<QColor, 6> out;
+    std::array<bool, 6> slotAssigned{};
+    std::vector<bool> modeUsed(n, false);
+
+    struct Match {
+        size_t slot = 0;
+        size_t modeIdx = 0;
+        double dist = 999.0;
+    };
+    std::vector<Match> matches;
+    for (size_t s = 0; s < 6; ++s) {
+        for (size_t m = 0; m < n; ++m) {
+            const double d = hueDistanceDeg(cw.modes[m].hue, kAnsiHues[s]);
+            if (d <= kMaxMatch[s]) {
+                matches.push_back({s, m, d});
+            }
+        }
+    }
+    std::sort(matches.begin(), matches.end(), [](const Match &a, const Match &b) {
+        return a.dist < b.dist;
+    });
+
+    for (const auto &mt : matches) {
+        if (slotAssigned[mt.slot] || modeUsed[mt.modeIdx])
+            continue;
+        slotAssigned[mt.slot] = true;
+        modeUsed[mt.modeIdx] = true;
+        out[mt.slot] = vivid(cw.modes[mt.modeIdx].color);
+    }
+
+    // Place any remaining unused real wallpaper modes into open visible slots first (prefer Color5, Color2, Color4, Color1, Color3, Color6)
+    constexpr std::array<size_t, 6> kFillOrder = {4, 1, 3, 0, 2, 5};
+    for (size_t m = 0; m < n; ++m) {
+        if (modeUsed[m])
+            continue;
+        for (size_t slot : kFillOrder) {
+            if (!slotAssigned[slot]) {
+                slotAssigned[slot] = true;
+                modeUsed[m] = true;
+                out[slot] = vivid(cw.modes[m].color);
+                break;
+            }
+        }
+    }
+
+    // Fill any still-unassigned slots strictly with lighter/brighter tonal variations of the wallpaper's OWN modes
+    size_t variantIdx = 0;
+    for (size_t slot : kFillOrder) {
+        if (!slotAssigned[slot]) {
+            const QColor base = cw.modes[variantIdx % n].color;
+            out[slot] = (variantIdx % 2 == 0)
+                ? bright(base)
+                : shiftTone(base, 12.0, 0.70, 0.80, 0.88, 0.34, 0.74);
+            variantIdx++;
+        }
+    }
+    return out;
 }
 
 void writeColorGroup(KConfigGroup &grp, const QMap<QString, QColor> &entries) {
@@ -323,55 +497,47 @@ void syncKonsolePalette(const QColor &bgBase, const QColor &fgBase, const std::a
 namespace ThemeSync {
 
 bool applyFromImage(const QString &imagePath, bool syncKonsole) {
-    QColor avgVibe;
-    auto clusters = extractColorway(imagePath, avgVibe);
-    if (clusters.empty())
+    const QImage img(imagePath);
+    if (img.isNull())
         return false;
 
-    // Pick a dark background anchored to the wallpaper's actual color atmosphere (deep & readable!)
-    QColor darkAnchor = avgVibe;
-    double bestDarkScore = -1.0;
-    for (const auto &cl : clusters) {
-        if (cl.light <= 0.42 && cl.count > 0) {
-            const double sc = cl.count * (0.4 + cl.sat);
-            if (sc > bestDarkScore) {
-                bestDarkScore = sc;
-                darkAnchor = cl.color;
-            }
-        }
-    }
+    const ColorwayResult cw = extractColorway(img);
 
     // Subtle 14% atmospheric tint into deep dark charcoal -> keeps menus & Dolphin 100% readable while carrying the wallpaper's vibe
-    const QColor bgWindow = blendRgb(QColor(15, 16, 20), darkAnchor, 0.14);
-    const QColor bgView = blendRgb(QColor(20, 22, 27), darkAnchor, 0.13);
-    const QColor bgAlt = blendRgb(QColor(26, 29, 36), darkAnchor, 0.14);
-    const QColor bgButton = blendRgb(QColor(28, 31, 39), darkAnchor, 0.15);
-    const QColor bgHeader = blendRgb(QColor(18, 20, 25), darkAnchor, 0.14);
-    const QColor bgKonsole = blendRgb(QColor(12, 14, 18), darkAnchor, 0.15);
+    const QColor bgWindow = blendRgb(QColor(15, 16, 20), cw.darkAnchor, 0.14);
+    const QColor bgView = blendRgb(QColor(20, 22, 27), cw.darkAnchor, 0.13);
+    const QColor bgAlt = blendRgb(QColor(26, 29, 36), cw.darkAnchor, 0.14);
+    const QColor bgButton = blendRgb(QColor(28, 31, 39), cw.darkAnchor, 0.15);
+    const QColor bgHeader = blendRgb(QColor(18, 20, 25), cw.darkAnchor, 0.14);
+    const QColor bgKonsole = blendRgb(QColor(12, 14, 18), cw.darkAnchor, 0.15);
 
-    // Build 6 distinct, faithful colorway tones from the wallpaper's K-Means clusters
-    std::vector<QColor> rawPalette;
-    rawPalette.reserve(6);
-    for (const auto &cl : clusters) {
-        rawPalette.push_back(makeReadableTone(cl.color, 0.56, 0.78, 0.84));
-    }
-    const size_t origCount = rawPalette.size();
-    while (rawPalette.size() < 6) {
-        const size_t padIdx = rawPalette.size() - origCount;
-        const QColor seed = rawPalette[rawPalette.size() % origCount];
-        const double t = std::clamp(0.22 + 0.14 * static_cast<double>(padIdx), 0.22, 0.68);
-        rawPalette.push_back(blendRgb(seed, QColor(210, 216, 226), t));
-    }
-
-    // Score-ranked 6-tone wallpaper colorway for Konsole Color1..Color6
-    std::array<QColor, 6> palette6 = {
-        rawPalette[0], rawPalette[1], rawPalette[2], rawPalette[3], rawPalette[4], rawPalette[5]
-    };
+    // Wallpaper-faithful 6-color palette for Konsole (never injects unrelated rainbow colors)
+    const std::array<QColor, 6> palette6 = buildWallpaperPalette(cw);
 
     // Primary & secondary accents for KDE UI
-    const QColor primaryAccent = rawPalette[0];
-    const QColor secondaryAccent = rawPalette.size() > 1 ? rawPalette[1] : primaryAccent.lighter(112);
-    const QColor tertiaryAccent = rawPalette.size() > 2 ? rawPalette[2] : secondaryAccent;
+    QColor primaryAccent;
+    QColor secondaryAccent;
+    QColor tertiaryAccent;
+    if (cw.isMonochrome || cw.modes.empty()) {
+        const bool warmBw = (cw.avgVibe.red() > cw.avgVibe.blue() + 6);
+        if (warmBw) {
+            primaryAccent = QColor(224, 184, 120);
+            secondaryAccent = QColor(212, 155, 106);
+            tertiaryAccent = QColor(228, 221, 210);
+        } else {
+            primaryAccent = QColor(137, 180, 250);
+            secondaryAccent = QColor(116, 199, 236);
+            tertiaryAccent = QColor(214, 222, 235);
+        }
+    } else {
+        primaryAccent = makeReadableTone(cw.modes[0].color, 0.56, 0.76, 0.38, 0.84);
+        secondaryAccent = cw.modes.size() > 1
+            ? makeReadableTone(cw.modes[1].color, 0.58, 0.78, 0.38, 0.84)
+            : shiftTone(cw.modes[0].color, +18.0, 0.66, 0.78, 1.0, 0.36, 0.80);
+        tertiaryAccent = cw.modes.size() > 2
+            ? makeReadableTone(cw.modes[2].color, 0.58, 0.78, 0.36, 0.82)
+            : secondaryAccent;
+    }
 
     const QColor accentHover = primaryAccent.lighter(112);
     const QColor selectionBg = blendRgb(bgWindow, primaryAccent, 0.42);
