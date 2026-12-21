@@ -34,7 +34,7 @@ echo "not an image" > "$WP/notes.txt"
 printf '{"wallpaper_dir": "%s"}\n' "$WP" > "$XDG_CONFIG_HOME/wallpicker/config.json"
 
 echo "== --version"
-"$BIN" --version | grep -q "1.0.0" || fail "--version"
+grep -q "1.0.0" <<<"$("$BIN" --version)" || fail "--version"
 
 echo "== --benchmark (cold index)"
 out="$("$BIN" --benchmark)"
@@ -66,7 +66,7 @@ EOF
 echo "== --benchmark (warm index must not rewrite cache)"
 before="$(stat -c %Y.%s "$INDEX")"
 sleep 1
-"$BIN" --benchmark | grep -q "Indexed 4 wallpapers" || fail "warm index count"
+grep -q "Indexed 4 wallpapers" <<<"$("$BIN" --benchmark)" || fail "warm index count"
 [[ "$(stat -c %Y.%s "$INDEX")" == "$before" ]] || fail "index.json rewritten without changes"
 
 echo "== --apply-image (ThemeSync)"

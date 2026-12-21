@@ -32,7 +32,7 @@ done
 ls -d "$XDG_DATA_HOME"/wallpicker/plugin-backup-* >/dev/null || fail "no backup made"
 
 echo "== apply.sh is idempotent"
-"$P/apply.sh" "$PLUGIN" | grep -q "already applied" || fail "second run was not a no-op"
+grep -q "already applied" <<<"$("$P/apply.sh" "$PLUGIN")" || fail "second run was not a no-op"
 
 echo "== apply.sh refuses a missing plugin"
 if "$P/apply.sh" "$WORK/nope" 2>/dev/null; then fail "missing plugin accepted"; fi
