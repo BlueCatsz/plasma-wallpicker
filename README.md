@@ -44,7 +44,7 @@ sudo pacman -S cmake ninja qt6-declarative qt6-imageformats qt6-shadertools laye
 ```
 
 Optional Plasma 6 integrations:
-- **[Smart Video Wallpaper Reborn](https://github.com/luisbocanegra/plasma-smart-video-wallpaper-reborn)** — enables live `.mp4`/`.webm`/`.mkv` video wallpapers (static `.png`/`.jpg`/`.webp` wallpapers automatically use KDE's built-in `org.kde.image` when running stock plugins).
+- **[Smart Video Wallpaper Reborn](https://github.com/luisbocanegra/plasma-smart-video-wallpaper-reborn)** — enables live `.mp4`/`.webm`/`.mkv` video wallpapers (static `.png`/`.jpg`/`.webp` wallpapers automatically use KDE's built-in `org.kde.image` when running stock plugins). Optional patches for image support, radial wipe transitions and a right-click carousel entry live in [`plugin-patches/smart-video-wallpaper-reborn/`](plugin-patches/smart-video-wallpaper-reborn/); re-apply them after a plugin update with its `apply.sh`.
 - **[Kurve](https://github.com/luisbocanegra/kurve)** (`luisbocanegra.audio.visualizer`) — automatic audio visualizer color sync.
 
 ## Build & Install
