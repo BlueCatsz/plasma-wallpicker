@@ -489,6 +489,21 @@ bool WallpaperController::generateThumbnail(const QString &src, const QString &d
 
     QImageReader reader(src);
     reader.setAutoTransform(true);
+    // Let the decoder downscale big images while reading (libjpeg DCT scaling), instead of
+    // decoding a full 4K/8K frame only to shrink it to 960x480. Decode at 2x the thumbnail
+    // bound so the final smooth scale keeps its quality. scaledSize is applied before the
+    // EXIF rotation, so swap axes for 90/270 degree images.
+    const QSize rawSize = reader.size();
+    if (rawSize.isValid()) {
+        const bool rotated = reader.transformation() & QImageIOHandler::TransformationRotate90;
+        const QSize shown = rotated ? rawSize.transposed() : rawSize;
+        const QSize decodeBound(960 * 2, 480 * 2);
+        if (shown.width() > decodeBound.width() || shown.height() > decodeBound.height()) {
+            const QSize target = shown.scaled(decodeBound, Qt::KeepAspectRatio);
+            if (!target.isEmpty())
+                reader.setScaledSize(rotated ? target.transposed() : target);
+        }
+    }
     QImage img = reader.read();
     if (img.isNull())
         return false;

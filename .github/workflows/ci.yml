@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Arch Linux (${{ matrix.compiler }})
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [gcc, clang]
+    steps:
+      - name: Install dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git cmake ninja gcc clang python patch diffutils ffmpeg \
+            qt6-base qt6-declarative qt6-shadertools qt6-imageformats \
+            layer-shell-qt kwindowsystem kconfig kirigami
+
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: |
+          if [ "${{ matrix.compiler }}" = clang ]; then export CXX=clang++; else export CXX=g++; fi
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Headless smoke tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Install into staging dir
+        run: |
+          DESTDIR="$PWD/stage" cmake --install build
+          test -x stage/usr/bin/plasma-wallpicker
+          test -f stage/usr/share/applications/plasma-wallpicker.desktop
+
+      - name: Compile standalone shaders
+        run: /usr/lib/qt6/bin/qsb --qt6 shaders/radial_wipe.frag -o "$RUNNER_TEMP/radial_wipe.frag.qsb"
+
+      - name: Lint shell scripts
+        run: |
+          pacman -S --noconfirm --needed shellcheck
+          shellcheck install.sh tests/*.sh plugin-patches/*/apply.sh

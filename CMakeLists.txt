@@ -74,3 +74,10 @@ target_link_libraries(plasma-wallpicker PRIVATE
 
 install(TARGETS plasma-wallpicker RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES packaging/plasma-wallpicker.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+
+option(BUILD_TESTING "Register headless smoke tests with CTest" ON)
+if(BUILD_TESTING)
+    enable_testing()
+    add_test(NAME headless-smoke COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/smoke.sh $<TARGET_FILE:plasma-wallpicker>)
+    add_test(NAME plugin-patches COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/plugin_patches.sh)
+endif()
