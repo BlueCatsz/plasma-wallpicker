@@ -122,6 +122,10 @@ Auto-generated on first launch at `$XDG_CONFIG_HOME/wallpicker/config.json` (def
 - **Expect Rough Edges:** Bugs and environment-specific quirks *will* happen—for example, initial `ffmpeg` thumbnail/WebP caching on very large folders takes a few seconds, `Qt`/`KDE` palette broadcasts can cause a brief repaint in open apps when color sync is enabled, and optional integrations (`Smart Video Wallpaper Reborn`, `Kurve`) depend on upstream plugin compatibility.
 - **Bug Reports Welcome:** If something breaks or behaves strangely on your setup, **opening a GitHub Issue is greatly appreciated**! Please include your distro, KDE Plasma / Qt6 version, monitor layout, and any terminal output.
 
+## Support
+
+Everything here stays free. If it's useful to you, optional tips are welcome on [Ko-fi](https://ko-fi.com/bluecatsz).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
